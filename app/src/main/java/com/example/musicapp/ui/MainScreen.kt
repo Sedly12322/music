@@ -32,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -42,6 +43,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -51,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.example.musicapp.model.LibraryTab
 import com.example.musicapp.model.Song
 import com.example.musicapp.ui.components.*
@@ -111,18 +115,26 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
         else window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    val animatedSongTopColor by animateColorAsState(targetValue = dynamicBackgroundColors.first, animationSpec = tween(800), label = "TopColor")
-    val animatedSongBottomColor by animateColorAsState(targetValue = dynamicBackgroundColors.second, animationSpec = tween(800), label = "BottomColor")
-    val animatedContentColor by animateColorAsState(targetValue = playerContentColor, animationSpec = tween(800), label = "ContentColor")
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.setAppInForeground(true)
+                Lifecycle.Event.ON_STOP -> viewModel.setAppInForeground(false)
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
-    val ambientTopColor = if (currentSong != null) animatedSongTopColor.copy(alpha = 0.32f) else Color(0xFF261C42)
-    val globalBrush = Brush.verticalGradient(
-        colors = listOf(
-            ambientTopColor,
-            Color(0xFF0E0E14),
-            Color(0xFF08080C)
-        )
-    )
+    LaunchedEffect(isFullscreen) {
+        viewModel.setFullPlayerVisible(isFullscreen)
+    }
+
+    val animatedSongTopColorState = animateColorAsState(targetValue = dynamicBackgroundColors.first, animationSpec = tween(800), label = "TopColor")
+    val animatedSongBottomColorState = animateColorAsState(targetValue = dynamicBackgroundColors.second, animationSpec = tween(800), label = "BottomColor")
+    val animatedContentColorState = animateColorAsState(targetValue = playerContentColor, animationSpec = tween(800), label = "ContentColor")
 
     fun togglePlayer(expand: Boolean) {
         scope.launch {
@@ -156,8 +168,9 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
 
         val w = (view.context as Activity).window
         val insetsController = WindowCompat.getInsetsController(w, view)
-        LaunchedEffect(isFullscreen) {
-            if (expandProgress.targetValue == 1f) {
+        val shouldHideNavBars by remember { derivedStateOf { expandProgress.targetValue == 1f } }
+        LaunchedEffect(shouldHideNavBars) {
+            if (shouldHideNavBars) {
                 insetsController.hide(WindowInsetsCompat.Type.navigationBars())
                 insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             } else {
@@ -166,7 +179,27 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF08080C)).background(globalBrush)) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF08080C))) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val ambientTopColor = if (currentSong != null) {
+                        animatedSongTopColorState.value.copy(alpha = 0.32f)
+                    } else {
+                        Color(0xFF261C42)
+                    }
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                ambientTopColor,
+                                Color(0xFF0E0E14),
+                                Color(0xFF08080C)
+                            )
+                        )
+                    )
+                }
+        )
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -541,8 +574,8 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
                         song = currentSong!!,
                         isPlaying = isPlaying,
                         viewModel = viewModel,
-                        backgroundColor = animatedSongTopColor,
-                        contentColor = animatedContentColor,
+                        backgroundColor = animatedSongTopColorState.value,
+                        contentColor = animatedContentColorState.value,
                         onPlayPauseClick = { viewModel.togglePlayPause() },
                         onClick = { togglePlayer(true) },
                         onDismiss = { viewModel.closePlayer() },
@@ -586,9 +619,9 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
                 FullPlayerScreen(
                     song = currentSong!!,
                     isPlaying = isPlaying,
-                    color1 = animatedSongTopColor,
-                    color2 = animatedSongBottomColor,
-                    contentColor = animatedContentColor,
+                    color1 = animatedSongTopColorState.value,
+                    color2 = animatedSongBottomColorState.value,
+                    contentColor = animatedContentColorState.value,
                     viewModel = viewModel,
                     onBackClick = { togglePlayer(false) },
                     isSheetOpen = showBottomSheet,

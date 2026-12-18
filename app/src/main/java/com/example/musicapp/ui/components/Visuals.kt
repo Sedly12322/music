@@ -25,24 +25,50 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
-fun AuroraBackground(color1: Color, color2: Color, bounceScale: Float, speedMultiplier: Float = 1f, modifier: Modifier = Modifier) {
-    val infiniteTransition = rememberInfiniteTransition()
-    val angle by infiniteTransition.animateFloat(
+fun AuroraBackground(
+    color1: Color,
+    color2: Color,
+    bounceScaleProvider: () -> Float,
+    speedMultiplier: Float = 1f,
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "aurora")
+    val angleState = infiniteTransition.animateFloat(
         initialValue = 0f, targetValue = 360f,
-        animationSpec = infiniteRepeatable(animation = tween((20000 / speedMultiplier).roundToInt().coerceAtLeast(1), easing = LinearEasing), repeatMode = RepeatMode.Restart)
+        animationSpec = infiniteRepeatable(animation = tween((20000 / speedMultiplier).roundToInt().coerceAtLeast(1), easing = LinearEasing), repeatMode = RepeatMode.Restart),
+        label = "auroraAngle"
     )
-    val breathe by infiniteTransition.animateFloat(initialValue = 0.9f, targetValue = 1.1f, animationSpec = infiniteRepeatable(animation = tween(4000, easing = FastOutSlowInEasing), repeatMode = RepeatMode.Reverse))
+    val breatheState = infiniteTransition.animateFloat(
+        initialValue = 0.9f, targetValue = 1.1f,
+        animationSpec = infiniteRepeatable(animation = tween(4000, easing = FastOutSlowInEasing), repeatMode = RepeatMode.Reverse),
+        label = "auroraBreathe"
+    )
+
+    val colors1 = remember(color1) { listOf(color1.copy(alpha = 0.85f), Color.Transparent) }
+    val colors2 = remember(color2) { listOf(color2.copy(alpha = 0.75f), Color.Transparent) }
+    val colors3 = remember(color1, color2) { listOf(color1.copy(alpha = 0.5f), color2.copy(alpha = 0.5f), Color.Transparent) }
+    val overlayColor = remember { Color.Black.copy(alpha = 0.2f) }
 
     Canvas(modifier = modifier.fillMaxSize().background(Color.Black)) {
-        val w = size.width; val h = size.height; val center = Offset(w/2, h/2)
-        val radius = w * 0.9f * bounceScale * breathe
-        val offset1 = Offset(center.x + cos(Math.toRadians(angle.toDouble())).toFloat() * w * 0.25f, center.y + sin(Math.toRadians(angle.toDouble())).toFloat() * h * 0.15f)
-        drawCircle(brush = Brush.radialGradient(colors = listOf(color1.copy(alpha = 0.85f), Color.Transparent), center = offset1, radius = radius), center = offset1, radius = radius)
-        val offset2 = Offset(center.x - cos(Math.toRadians(angle.toDouble())).toFloat() * w * 0.25f, center.y - sin(Math.toRadians(angle.toDouble())).toFloat() * h * 0.15f + h*0.2f)
-        drawCircle(brush = Brush.radialGradient(colors = listOf(color2.copy(alpha = 0.75f), Color.Transparent), center = offset2, radius = radius * 0.9f), center = offset2, radius = radius * 0.9f)
-        val offset3 = Offset(center.x, center.y + h * 0.2f)
-        drawCircle(brush = Brush.radialGradient(colors = listOf(color1.copy(alpha = 0.5f), color2.copy(alpha = 0.5f), Color.Transparent), center = offset3, radius = radius * 1.1f), center = offset3, radius = radius * 1.1f)
-        drawRect(color = Color.Black.copy(alpha = 0.2f))
+        val w = size.width
+        val h = size.height
+        val centerX = w / 2f
+        val centerY = h / 2f
+        val radius = w * 0.9f * bounceScaleProvider() * breatheState.value
+        val rad = Math.toRadians(angleState.value.toDouble())
+        val cosVal = cos(rad).toFloat()
+        val sinVal = sin(rad).toFloat()
+
+        val offset1 = Offset(centerX + cosVal * w * 0.25f, centerY + sinVal * h * 0.15f)
+        drawCircle(brush = Brush.radialGradient(colors = colors1, center = offset1, radius = radius), center = offset1, radius = radius)
+
+        val offset2 = Offset(centerX - cosVal * w * 0.25f, centerY - sinVal * h * 0.15f + h * 0.2f)
+        drawCircle(brush = Brush.radialGradient(colors = colors2, center = offset2, radius = radius * 0.9f), center = offset2, radius = radius * 0.9f)
+
+        val offset3 = Offset(centerX, centerY + h * 0.2f)
+        drawCircle(brush = Brush.radialGradient(colors = colors3, center = offset3, radius = radius * 1.1f), center = offset3, radius = radius * 1.1f)
+
+        drawRect(color = overlayColor)
     }
 }
 
@@ -54,6 +80,7 @@ fun RealAudioVisualizer(viewModel: MusicViewModel, barColor: Color, modifier: Mo
 
     val brush = remember(barColor) { Brush.verticalGradient(0.0f to barColor.copy(alpha = 0.2f), 0.5f to barColor, 1.0f to barColor.copy(alpha = 0.2f)) }
     val reusablePath = remember { Path() }
+    val waveBufferState = remember { arrayOf(FloatArray(40)) }
 
     Canvas(modifier = modifier) {
         if (frequencies.isEmpty()) return@Canvas
@@ -97,26 +124,32 @@ fun RealAudioVisualizer(viewModel: MusicViewModel, barColor: Color, modifier: Mo
 
                     if (isMirrored) {
                         val angleRight = Math.toRadians((i * 180.0 / barCount) - 90.0)
-                        val startX1 = centerX + (cos(angleRight) * radius).toFloat()
-                        val startY1 = centerY + (sin(angleRight) * radius).toFloat()
-                        val endX1 = centerX + (cos(angleRight) * (radius + barHeight)).toFloat()
-                        val endY1 = centerY + (sin(angleRight) * (radius + barHeight)).toFloat()
+                        val cosR = cos(angleRight).toFloat()
+                        val sinR = sin(angleRight).toFloat()
+                        val startX1 = centerX + cosR * radius
+                        val startY1 = centerY + sinR * radius
+                        val endX1 = centerX + cosR * (radius + barHeight)
+                        val endY1 = centerY + sinR * (radius + barHeight)
                         drawLine(color = barColor, start = Offset(startX1, startY1), end = Offset(endX1, endY1), strokeWidth = 10f, cap = StrokeCap.Round)
 
                         if (i != 0) {
                             val angleLeft = Math.toRadians((-i * 180.0 / barCount) - 90.0)
-                            val startX2 = centerX + (cos(angleLeft) * radius).toFloat()
-                            val startY2 = centerY + (sin(angleLeft) * radius).toFloat()
-                            val endX2 = centerX + (cos(angleLeft) * (radius + barHeight)).toFloat()
-                            val endY2 = centerY + (sin(angleLeft) * (radius + barHeight)).toFloat()
+                            val cosL = cos(angleLeft).toFloat()
+                            val sinL = sin(angleLeft).toFloat()
+                            val startX2 = centerX + cosL * radius
+                            val startY2 = centerY + sinL * radius
+                            val endX2 = centerX + cosL * (radius + barHeight)
+                            val endY2 = centerY + sinL * (radius + barHeight)
                             drawLine(color = barColor, start = Offset(startX2, startY2), end = Offset(endX2, endY2), strokeWidth = 10f, cap = StrokeCap.Round)
                         }
                     } else {
                         val angle = Math.toRadians((i * 360.0 / barCount) - 90.0)
-                        val startX = centerX + (cos(angle) * radius).toFloat()
-                        val startY = centerY + (sin(angle) * radius).toFloat()
-                        val endX = centerX + (cos(angle) * (radius + barHeight)).toFloat()
-                        val endY = centerY + (sin(angle) * (radius + barHeight)).toFloat()
+                        val cosA = cos(angle).toFloat()
+                        val sinA = sin(angle).toFloat()
+                        val startX = centerX + cosA * radius
+                        val startY = centerY + sinA * radius
+                        val endX = centerX + cosA * (radius + barHeight)
+                        val endY = centerY + sinA * (radius + barHeight)
                         drawLine(color = barColor, start = Offset(startX, startY), end = Offset(endX, endY), strokeWidth = 10f, cap = StrokeCap.Round)
                     }
                 }
@@ -125,13 +158,16 @@ fun RealAudioVisualizer(viewModel: MusicViewModel, barColor: Color, modifier: Mo
             VisualizerType.WAVE -> {
                 reusablePath.reset()
 
-                val fullWave = if (isMirrored) {
-                    val arr = FloatArray(barCount * 2)
-                    for (i in 0 until barCount) arr[i] = frequencies[barCount - 1 - i]
-                    for (i in 0 until barCount) arr[barCount + i] = frequencies[i]
-                    arr
+                val requiredSize = if (isMirrored) barCount * 2 else barCount
+                if (waveBufferState[0].size != requiredSize) {
+                    waveBufferState[0] = FloatArray(requiredSize)
+                }
+                val fullWave = waveBufferState[0]
+                if (isMirrored) {
+                    for (i in 0 until barCount) fullWave[i] = frequencies[barCount - 1 - i]
+                    for (i in 0 until barCount) fullWave[barCount + i] = frequencies[i]
                 } else {
-                    frequencies.toFloatArray()
+                    for (i in 0 until barCount) fullWave[i] = frequencies[i]
                 }
 
                 val stepX = size.width / (fullWave.size - 1).coerceAtLeast(1)

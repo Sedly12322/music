@@ -27,14 +27,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -76,8 +74,6 @@ fun FullPlayerScreen(
     onSheetStateChange: (Boolean) -> Unit
 ) {
     val duration by viewModel.duration.collectAsState()
-    val targetBounceScale by viewModel.targetBounceScale.collectAsState()
-    val animatedBounceScale by animateFloatAsState(targetValue = targetBounceScale, animationSpec = spring(dampingRatio = 0.4f, stiffness = 200f))
     val outputDeviceName by viewModel.outputDeviceName.collectAsState()
 
     val isAuroraEnabled by viewModel.isAuroraEnabled.collectAsState()
@@ -106,7 +102,6 @@ fun FullPlayerScreen(
     val coverOffsetX = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     var screenWidth by remember { mutableIntStateOf(0) }
-    val shadowPaint = remember { Paint() }
 
     var activeOverlay by remember { mutableStateOf(PlayerOverlayType.QUEUE) }
 
@@ -122,19 +117,18 @@ fun FullPlayerScreen(
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        if (isAuroraEnabled && !isPowerSaveMode) {
-            AuroraBackground(color1 = color1, color2 = color2, bounceScale = animatedBounceScale, speedMultiplier = auroraSpeed)
-        } else {
-            Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(color1, color2, Color.Black))))
-        }
-
-        if (isPulseEnabled && !isPowerSaveMode) {
-            PulseBackground(color = contentColor, bounceScale = animatedBounceScale, isPlaying = isPlaying, modifier = Modifier.alpha(0.5f))
-        }
-
-        if (isParticlesEnabled && !isPowerSaveMode) {
-            ParticleBackground(color = contentColor, bounceScale = animatedBounceScale, isPlaying = isPlaying, modifier = Modifier.alpha(0.6f))
-        }
+        PlayerAnimatedBackground(
+            viewModel = viewModel,
+            color1 = color1,
+            color2 = color2,
+            contentColor = contentColor,
+            isPlaying = isPlaying,
+            isAuroraEnabled = isAuroraEnabled,
+            isPulseEnabled = isPulseEnabled,
+            isParticlesEnabled = isParticlesEnabled,
+            isPowerSaveMode = isPowerSaveMode,
+            auroraSpeed = auroraSpeed
+        )
 
         Column(
             modifier = Modifier
@@ -243,78 +237,18 @@ fun FullPlayerScreen(
             Spacer(modifier = Modifier.weight(0.08f))
 
             // --- OBAL ALBA (S GPU graphicsLayer pro plynulé animace bez rekompozice) ---
-            val coverShape = RoundedCornerShape(28.dp)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.84f)
-                    .aspectRatio(1f)
-                    .graphicsLayer {
-                        val bounce = if (isCoverBounceEnabled && !isPowerSaveMode) (1f + (animatedBounceScale - 1f) * 0.25f) else 1f
-                        val totalScale = bounce * playPauseCoverScale
-                        translationX = coverOffsetX.value
-                        scaleX = totalScale
-                        scaleY = totalScale
-                    }
-                    .drawBehind {
-                        drawIntoCanvas { canvas ->
-                            val frameworkPaint = shadowPaint.asFrameworkPaint()
-                            frameworkPaint.color = android.graphics.Color.TRANSPARENT
-                            frameworkPaint.setShadowLayer(
-                                90f, 0f, 24f,
-                                color1.copy(alpha = 0.65f).toArgb()
-                            )
-                            canvas.drawRoundRect(
-                                0f, 0f, size.width, size.height,
-                                28.dp.toPx(), 28.dp.toPx(), shadowPaint
-                            )
-                        }
-                    }
-                    .clip(coverShape)
-                    .background(Color(0xFF22222C))
-                    .border(1.5.dp, contentColor.copy(alpha = 0.16f), coverShape)
-                    .pointerInput(Unit) {
-                        detectHorizontalDragGestures(
-                            onDragEnd = {
-                                val threshold = screenWidth * 0.25f
-                                if (coverOffsetX.value > threshold) {
-                                    scope.launch {
-                                        coverOffsetX.animateTo(screenWidth.toFloat(), tween(200))
-                                        viewModel.skipPrevious()
-                                        coverOffsetX.snapTo(-screenWidth.toFloat())
-                                        coverOffsetX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
-                                    }
-                                } else if (coverOffsetX.value < -threshold) {
-                                    scope.launch {
-                                        coverOffsetX.animateTo(-screenWidth.toFloat(), tween(200))
-                                        viewModel.skipNext()
-                                        coverOffsetX.snapTo(screenWidth.toFloat())
-                                        coverOffsetX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
-                                    }
-                                } else {
-                                    scope.launch { coverOffsetX.animateTo(0f, spring(dampingRatio = 0.6f)) }
-                                }
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                scope.launch { coverOffsetX.snapTo(coverOffsetX.value + dragAmount) }
-                                change.consume()
-                            }
-                        )
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Rounded.Album,
-                    contentDescription = null,
-                    tint = contentColor.copy(alpha = 0.2f),
-                    modifier = Modifier.size(84.dp)
-                )
-                AsyncImage(
-                    model = song.albumArt,
-                    contentDescription = "Cover",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-            }
+            BouncingAlbumCover(
+                song = song,
+                color1 = color1,
+                contentColor = contentColor,
+                viewModel = viewModel,
+                isCoverBounceEnabled = isCoverBounceEnabled,
+                isPowerSaveMode = isPowerSaveMode,
+                playPauseCoverScale = playPauseCoverScale,
+                coverOffsetX = coverOffsetX,
+                screenWidth = screenWidth,
+                scope = scope
+            )
 
             Spacer(modifier = Modifier.height(24.dp))
 
@@ -530,11 +464,158 @@ fun FullPlayerScreen(
                     isLoading = isLoadingLyrics,
                     viewModel = viewModel,
                     onSeekTo = { timeMs -> viewModel.seekTo(timeMs.toFloat()) },
-                    onRetry = { viewModel.fetchLyrics(song.artist, song.title) },
+                    onRetry = { viewModel.fetchLyrics(song.artist, song.title, forceRefresh = true) },
                     onDismiss = { onSheetStateChange(false) }
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PlayerAnimatedBackground(
+    viewModel: MusicViewModel,
+    color1: Color,
+    color2: Color,
+    contentColor: Color,
+    isPlaying: Boolean,
+    isAuroraEnabled: Boolean,
+    isPulseEnabled: Boolean,
+    isParticlesEnabled: Boolean,
+    isPowerSaveMode: Boolean,
+    auroraSpeed: Float
+) {
+    val targetBounceScale by viewModel.targetBounceScale.collectAsState()
+    val animatedBounceScaleState = animateFloatAsState(
+        targetValue = targetBounceScale,
+        animationSpec = spring(dampingRatio = 0.4f, stiffness = 200f),
+        label = "bgBounceScale"
+    )
+    val bounceProvider = remember { { animatedBounceScaleState.value } }
+
+    if (isAuroraEnabled && !isPowerSaveMode) {
+        AuroraBackground(
+            color1 = color1,
+            color2 = color2,
+            bounceScaleProvider = bounceProvider,
+            speedMultiplier = auroraSpeed
+        )
+    } else {
+        Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(color1, color2, Color.Black))))
+    }
+
+    if (isPulseEnabled && !isPowerSaveMode) {
+        PulseBackground(
+            color = contentColor,
+            bounceScaleProvider = bounceProvider,
+            isPlaying = isPlaying,
+            modifier = Modifier.alpha(0.5f)
+        )
+    }
+
+    if (isParticlesEnabled && !isPowerSaveMode) {
+        ParticleBackground(
+            color = contentColor,
+            bounceScaleProvider = bounceProvider,
+            isPlaying = isPlaying,
+            modifier = Modifier.alpha(0.6f)
+        )
+    }
+}
+
+@Composable
+private fun BouncingAlbumCover(
+    song: Song,
+    color1: Color,
+    contentColor: Color,
+    viewModel: MusicViewModel,
+    isCoverBounceEnabled: Boolean,
+    isPowerSaveMode: Boolean,
+    playPauseCoverScale: Float,
+    coverOffsetX: Animatable<Float, AnimationVector1D>,
+    screenWidth: Int,
+    scope: kotlinx.coroutines.CoroutineScope
+) {
+    val targetBounceScale by viewModel.targetBounceScale.collectAsState()
+    val animatedBounceScaleState = animateFloatAsState(
+        targetValue = targetBounceScale,
+        animationSpec = spring(dampingRatio = 0.4f, stiffness = 200f),
+        label = "coverBounceScale"
+    )
+    val glowColors = remember(color1) { listOf(color1.copy(alpha = 0.55f), Color.Transparent) }
+    val coverShape = RoundedCornerShape(28.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth(0.84f)
+            .aspectRatio(1f)
+            .graphicsLayer {
+                val bounce = if (isCoverBounceEnabled && !isPowerSaveMode) {
+                    1f + (animatedBounceScaleState.value - 1f) * 0.25f
+                } else 1f
+                val totalScale = bounce * playPauseCoverScale
+                translationX = coverOffsetX.value
+                scaleX = totalScale
+                scaleY = totalScale
+            }
+            .drawBehind {
+                val glowRadius = size.maxDimension * 0.72f
+                val glowCenter = Offset(center.x, center.y + 18.dp.toPx())
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = glowColors,
+                        center = glowCenter,
+                        radius = glowRadius
+                    ),
+                    radius = glowRadius,
+                    center = glowCenter
+                )
+            }
+            .clip(coverShape)
+            .background(Color(0xFF22222C))
+            .border(1.5.dp, contentColor.copy(alpha = 0.16f), coverShape)
+            .pointerInput(screenWidth) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        val threshold = screenWidth * 0.25f
+                        if (coverOffsetX.value > threshold) {
+                            scope.launch {
+                                coverOffsetX.animateTo(screenWidth.toFloat(), tween(200))
+                                viewModel.skipPrevious()
+                                coverOffsetX.snapTo(-screenWidth.toFloat())
+                                coverOffsetX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
+                            }
+                        } else if (coverOffsetX.value < -threshold) {
+                            scope.launch {
+                                coverOffsetX.animateTo(-screenWidth.toFloat(), tween(200))
+                                viewModel.skipNext()
+                                coverOffsetX.snapTo(screenWidth.toFloat())
+                                coverOffsetX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
+                            }
+                        } else {
+                            scope.launch { coverOffsetX.animateTo(0f, spring(dampingRatio = 0.6f)) }
+                        }
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        scope.launch { coverOffsetX.snapTo(coverOffsetX.value + dragAmount) }
+                        change.consume()
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            Icons.Rounded.Album,
+            contentDescription = null,
+            tint = contentColor.copy(alpha = 0.2f),
+            modifier = Modifier.size(84.dp)
+        )
+        AsyncImage(
+            model = song.albumArt,
+            contentDescription = "Cover",
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Crop
+        )
     }
 }
 
@@ -595,9 +676,9 @@ fun QueueOverlay(
     val listState = rememberLazyListState()
     val spotifyGreen = Color(0xFF1DB954)
 
-    val currentItem = remember(queueItems, currentIndex) { queueItems.find { it.index == currentIndex } }
-    val manualItems = remember(queueItems, currentIndex) { queueItems.filter { it.index > currentIndex && it.isManual } }
-    val autoItems = remember(queueItems, currentIndex) { queueItems.filter { it.index > currentIndex && !it.isManual } }
+    val currentItem = remember(queueItems, currentIndex) { queueItems.firstOrNull { it.index == currentIndex } }
+    val manualItems = remember(queueItems, currentIndex) { queueItems.filter { it.index != currentIndex && it.isManual } }
+    val autoItems = remember(queueItems, currentIndex) { queueItems.filter { it.index != currentIndex && !it.isManual } }
 
     val bgBrush = remember(accentColor) {
         Brush.verticalGradient(
@@ -765,12 +846,12 @@ fun QueueOverlay(
                         SpotifyQueueRow(
                             queueItem = qItem,
                             isManual = true,
-                            canMoveUp = pos > 0,
-                            canMoveDown = pos < manualItems.lastIndex,
+                            canMoveUp = !shuffleModeEnabled && pos > 0,
+                            canMoveDown = !shuffleModeEnabled && pos < manualItems.lastIndex,
                             onPlayItem = onPlayItem,
                             onRemoveItem = onRemoveItem,
-                            onMoveUp = { onMoveItem(qItem.index, qItem.index - 1) },
-                            onMoveDown = { onMoveItem(qItem.index, qItem.index + 1) }
+                            onMoveUp = { onMoveItem(qItem.index, manualItems[pos - 1].index) },
+                            onMoveDown = { onMoveItem(qItem.index, manualItems[pos + 1].index) }
                         )
                     }
                 }
@@ -796,12 +877,12 @@ fun QueueOverlay(
                         SpotifyQueueRow(
                             queueItem = qItem,
                             isManual = false,
-                            canMoveUp = pos > 0,
-                            canMoveDown = pos < autoItems.lastIndex,
+                            canMoveUp = !shuffleModeEnabled && pos > 0,
+                            canMoveDown = !shuffleModeEnabled && pos < autoItems.lastIndex,
                             onPlayItem = onPlayItem,
                             onRemoveItem = onRemoveItem,
-                            onMoveUp = { onMoveItem(qItem.index, qItem.index - 1) },
-                            onMoveDown = { onMoveItem(qItem.index, qItem.index + 1) }
+                            onMoveUp = { onMoveItem(qItem.index, autoItems[pos - 1].index) },
+                            onMoveDown = { onMoveItem(qItem.index, autoItems[pos + 1].index) }
                         )
                     }
                 }
@@ -894,10 +975,11 @@ fun SpotifyQueueRow(
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit
 ) {
+    val currentItemIndex by rememberUpdatedState(queueItem.index)
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = {
             if (it == SwipeToDismissBoxValue.EndToStart) {
-                onRemoveItem(queueItem.index)
+                onRemoveItem(currentItemIndex)
                 true
             } else false
         },
@@ -1037,6 +1119,11 @@ fun LyricsOverlay(
     val listState = rememberLazyListState()
     val isSynced = lyricsLines.firstOrNull()?.isSynced == true
     val isNotFound = lyricsLines.size == 1 && lyricsLines.first().text == "Text nebyl nalezen"
+
+    DisposableEffect(Unit) {
+        viewModel.setLyricsVisible(true)
+        onDispose { viewModel.setLyricsVisible(false) }
+    }
 
     LaunchedEffect(currentIndex) {
         if (isSynced && currentIndex >= 0 && !listState.isScrollInProgress) {

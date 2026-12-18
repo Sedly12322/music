@@ -16,6 +16,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -267,8 +270,9 @@ fun PlaylistRow(playlist: Playlist, onDeleteClick: (() -> Unit)? = null, onClick
 
 @Composable
 fun ArtistRow(artist: Artist, viewModel: MusicViewModel, onClick: () -> Unit) {
-    val artistImages by viewModel.artistImages.collectAsState()
-    val imageUrl = artistImages[artist.name]
+    val imageUrl by remember(artist.name) {
+        viewModel.artistImages.map { it[artist.name] }.distinctUntilChanged()
+    }.collectAsState(initial = viewModel.artistImages.value[artist.name])
     val shape = RoundedCornerShape(18.dp)
 
     LaunchedEffect(artist.name) {

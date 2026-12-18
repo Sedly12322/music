@@ -25,9 +25,37 @@ class MusicRepository(private val context: Context, private val db: MusicDatabas
     private val artistImageCache = ConcurrentHashMap<String, String>()
 
     companion object {
-        private val LRC_LINE_REGEX = Regex("\\[(\\d+):(\\d+)[\\.:](\\d+)\\](.*)")
+        private val LRC_TIMESTAMP_REGEX = Regex("\\[(\\d+):(\\d+)(?:[\\.:](\\d+))?\\]")
         private val BRACKETS_REGEX = Regex("\\(.*?\\)|\\[.*?\\]")
         private val FEAT_REGEX = Regex("(?i)\\s+(feat\\.|ft\\.|&|x|vs\\.).*")
+
+        /** Parses synced LRC text including multi-timestamp lines and 1/2/3-digit fractional seconds. */
+        internal fun parseLrcLyrics(lrc: String): List<LyricLine> {
+            val lines = mutableListOf<LyricLine>()
+
+            lrc.lines().forEach { line ->
+                val matches = LRC_TIMESTAMP_REGEX.findAll(line).toList()
+                if (matches.isNotEmpty()) {
+                    val text = line.replace(LRC_TIMESTAMP_REGEX, "").trim()
+                    if (text.isNotBlank()) {
+                        for (match in matches) {
+                            val min = match.groupValues[1].toLong()
+                            val sec = match.groupValues[2].toLong()
+                            val frac = match.groupValues[3]
+                            val ms = when (frac.length) {
+                                0 -> 0L
+                                1 -> frac.toLong() * 100L
+                                2 -> frac.toLong() * 10L
+                                else -> frac.take(3).toLong()
+                            }
+                            val timeMs = (min * 60_000L) + (sec * 1_000L) + ms
+                            lines.add(LyricLine(timeMs, text))
+                        }
+                    }
+                }
+            }
+            return lines.sortedBy { it.time }
+        }
     }
 
     fun clearCaches() {
@@ -121,11 +149,13 @@ class MusicRepository(private val context: Context, private val db: MusicDatabas
     }
 
     // 2. Texty písní (LrcLib + Fallback na Lyrics.ovh)
-    suspend fun fetchLyrics(artist: String, title: String): List<LyricLine> = withContext(Dispatchers.IO) {
+    suspend fun fetchLyrics(artist: String, title: String, forceRefresh: Boolean = false): List<LyricLine> = withContext(Dispatchers.IO) {
         val cacheKey = "$artist - $title"
 
-        // 1. KONTROLA CACHE: Pokud už text máme, vrátíme ho hned
-        lyricsCache[cacheKey]?.let { return@withContext it }
+        // 1. KONTROLA CACHE: Pokud už text máme (a není vynuceno obnovení), vrátíme ho hned
+        if (!forceRefresh) {
+            lyricsCache[cacheKey]?.let { return@withContext it }
+        }
 
         // 2. POKUS A: Vyčištěné názvy (největší šance na úspěch)
         val cleanArtist = cleanString(artist)
@@ -139,10 +169,7 @@ class MusicRepository(private val context: Context, private val db: MusicDatabas
         }
 
         val result = lines ?: listOf(LyricLine(0, "Text nebyl nalezen", false))
-
-        if (lines != null) {
-            lyricsCache[cacheKey] = result
-        }
+        lyricsCache[cacheKey] = result
 
         result
     }
@@ -202,25 +229,6 @@ class MusicRepository(private val context: Context, private val db: MusicDatabas
     }
 
     // --- PARSOVÁNÍ ---
-
-    private fun parseLrcLyrics(lrc: String): List<LyricLine> {
-        val lines = mutableListOf<LyricLine>()
-
-        lrc.lines().forEach { line ->
-            val match = LRC_LINE_REGEX.find(line)
-            if (match != null) {
-                val (min, sec, centisec, text) = match.destructured
-                val msMultiplier = if (centisec.length == 3) 1 else 10
-
-                val timeMs = (min.toLong() * 60 * 1000) +
-                        (sec.toLong() * 1000) +
-                        (centisec.toLong() * msMultiplier)
-
-                if (text.isNotBlank()) lines.add(LyricLine(timeMs, text.trim()))
-            }
-        }
-        return lines.sortedBy { it.time }
-    }
 
     private fun parsePlainLyrics(text: String) = text.lines()
         .filter { it.isNotBlank() }

@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -21,12 +20,14 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import androidx.palette.graphics.Palette
 import coil.request.ImageRequest
@@ -46,8 +47,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.hypot
 import kotlin.math.pow
 
@@ -139,14 +142,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private var visualizer: Visualizer? = null
     private var audioSessionId: Int = 0
+    private var visualizerSessionId: Int = -1
     private val visualizerBarCount = 20
     private var previousMagnitudes = FloatArray(visualizerBarCount)
     private var fftMagnitudesBuffer = FloatArray(0)
     private val smoothingFactor = 0.6f
 
+    private var isAppInForeground: Boolean = true
+    private var isFullPlayerVisible: Boolean = false
+    private var isLyricsVisible: Boolean = false
+    private val loadingArtists = mutableSetOf<String>()
+
     private var progressJob: Job? = null
     private var playlistFilterJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var playSongJob: Job? = null
+    private var colorExtractJob: Job? = null
+    private var lyricsJob: Job? = null
     private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
 
     // --- SETTINGS ---
@@ -205,6 +217,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 legacyFavs.forEach { uriStr ->
                     repository.addSongToPlaylist(favPlaylist.playlistId, uriStr)
                 }
+                favoritesManager.clearFavorites()
             }
             repository.getFavoriteSongUris().collect { uris ->
                 _favoriteIds.value = uris.toSet()
@@ -242,12 +255,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadArtistImage(name: String) {
         if (_artistImages.value.containsKey(name)) return
+        synchronized(loadingArtists) {
+            if (!loadingArtists.add(name)) return
+        }
         viewModelScope.launch {
-            if (!_artistImages.value.containsKey(name)) {
-                val url = repository.fetchArtistImageUrl(name) ?: ""
-                val currentMap = _artistImages.value.toMutableMap()
-                currentMap[name] = url
-                _artistImages.value = currentMap
+            try {
+                if (!_artistImages.value.containsKey(name)) {
+                    val url = repository.fetchArtistImageUrl(name) ?: ""
+                    _artistImages.update { it + (name to url) }
+                }
+            } finally {
+                synchronized(loadingArtists) {
+                    loadingArtists.remove(name)
+                }
             }
         }
     }
@@ -271,19 +291,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         mediaController?.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
-                if (isPlaying) {
-                    mediaController?.sessionExtras?.let { checkAndStartVisualizer(it) }
+                syncVisualizerState()
+                if (isPlaying && isAppInForeground) {
                     startProgressUpdate()
                 } else {
-                    visualizer?.enabled = false
-                    _targetBounceScale.value = 1f
+                    progressJob?.cancel()
                 }
             }
 
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 _progress.value = newPosition.positionMs
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                    viewModelScope.launch { delay(150); startVisualizer() }
+                    viewModelScope.launch { delay(150); syncVisualizerState() }
                 }
             }
 
@@ -311,16 +330,55 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     cancelSleepTimer()
                 }
             }
-            override fun onShuffleModeEnabledChanged(enabled: Boolean) { _shuffleModeEnabled.value = enabled }
+            override fun onShuffleModeEnabledChanged(enabled: Boolean) {
+                _shuffleModeEnabled.value = enabled
+                updateQueue()
+            }
             override fun onRepeatModeChanged(mode: Int) { _repeatMode.value = mode }
             override fun onTimelineChanged(timeline: Timeline, reason: Int) { updateQueue() }
         })
     }
 
+    fun setAppInForeground(inForeground: Boolean) {
+        if (isAppInForeground == inForeground) return
+        isAppInForeground = inForeground
+        if (!inForeground) {
+            visualizer?.enabled = false
+            _targetBounceScale.value = 1f
+            progressJob?.cancel()
+        } else {
+            syncVisualizerState()
+            if (_isPlaying.value) startProgressUpdate()
+        }
+    }
+
+    fun setFullPlayerVisible(visible: Boolean) {
+        if (isFullPlayerVisible == visible) return
+        isFullPlayerVisible = visible
+        syncVisualizerState()
+    }
+
+    fun setLyricsVisible(visible: Boolean) {
+        isLyricsVisible = visible
+    }
+
+    fun onAudioPermissionGranted() {
+        syncVisualizerState()
+    }
+
+    private fun syncVisualizerState() {
+        if (_isPlaying.value && isAppInForeground && isFullPlayerVisible) {
+            startVisualizer()
+        } else {
+            visualizer?.enabled = false
+            _targetBounceScale.value = 1f
+        }
+    }
+
     private fun checkAndStartVisualizer(extras: Bundle) {
         val id = extras.getInt("AUDIO_SESSION_ID", 0)
         if (id != 0) audioSessionId = id
-        if (_isPlaying.value) startVisualizer()
+        syncVisualizerState()
     }
 
     private fun syncPlayerState() {
@@ -336,20 +394,25 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (_isPlaying.value) {
                 controller.sessionExtras?.let { checkAndStartVisualizer(it) }
-                startProgressUpdate()
+                if (isAppInForeground) startProgressUpdate()
             }
         }
     }
 
     private fun startVisualizer() {
+        if (!isAppInForeground || !isFullPlayerVisible || !_isPlaying.value) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        val idToUse = if (audioSessionId > 0) audioSessionId else 0
         try {
-            if (visualizer != null && visualizer?.enabled == false) {
-                visualizer?.enabled = true
+            if (visualizer != null && visualizerSessionId == idToUse) {
+                if (visualizer?.enabled == false) {
+                    visualizer?.enabled = true
+                }
                 return
             }
             visualizer?.release()
-            val idToUse = if (audioSessionId > 0) audioSessionId else 0
+            visualizer = null
+            visualizerSessionId = -1
             visualizer = Visualizer(idToUse).apply {
                 captureSize = Visualizer.getCaptureSizeRange()[1]
                 setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
@@ -358,6 +421,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }, Visualizer.getMaxCaptureRate(), false, true)
                 enabled = true
             }
+            visualizerSessionId = idToUse
         } catch (e: Exception) {
             if (audioSessionId != 0) { audioSessionId = 0; startVisualizer() }
         }
@@ -366,6 +430,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun stopVisualizer() {
         visualizer?.release()
         visualizer = null
+        visualizerSessionId = -1
         _visualizerData.value = emptyList()
         _targetBounceScale.value = 1f
     }
@@ -447,21 +512,28 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playSong(song: Song, sourceList: List<Song> = _allSongs.value) {
         val controller = mediaController ?: return
+        if (sourceList.isEmpty()) return
         val startIndex = sourceList.indexOfFirst { it.uri == song.uri }
-        if (startIndex != -1) {
-            val items = sourceList.map { s ->
-                val meta = MediaMetadata.Builder()
-                    .setTitle(s.title)
-                    .setArtist(s.artist)
-                    .apply { s.albumArt?.let { setArtworkUri(it) } }
-                    .build()
-                MediaItem.Builder()
-                    .setUri(s.uri)
-                    .setMediaId(s.uri.toString())
-                    .setMediaMetadata(meta)
-                    .build()
+        if (startIndex == -1) return
+
+        val listSnapshot = sourceList.toList()
+        playSongJob?.cancel()
+        playSongJob = viewModelScope.launch {
+            val items = withContext(Dispatchers.Default) {
+                listSnapshot.map { s ->
+                    val meta = MediaMetadata.Builder()
+                        .setTitle(s.title)
+                        .setArtist(s.artist)
+                        .apply { s.albumArt?.let { setArtworkUri(it) } }
+                        .build()
+                    MediaItem.Builder()
+                        .setUri(s.uri)
+                        .setMediaId(s.uri.toString())
+                        .setMediaMetadata(meta)
+                        .build()
+                }
             }
-            controller.setMediaItems(items, startIndex, androidx.media3.common.C.TIME_UNSET)
+            controller.setMediaItems(items, startIndex, C.TIME_UNSET)
             controller.prepare()
             controller.play()
         }
@@ -469,6 +541,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addToQueue(song: Song) {
         val controller = mediaController ?: return
+        if (controller.shuffleModeEnabled) {
+            val args = Bundle().apply {
+                putString(MusicService.EXTRA_URI, song.uri.toString())
+                putString(MusicService.EXTRA_TITLE, song.title)
+                putString(MusicService.EXTRA_ARTIST, song.artist)
+                song.albumArt?.let { putString(MusicService.EXTRA_ART_URI, it.toString()) }
+            }
+            controller.sendCustomCommand(
+                SessionCommand(MusicService.COMMAND_ADD_TO_QUEUE_SHUFFLED, Bundle.EMPTY),
+                args
+            )
+            return
+        }
+
         val meta = MediaMetadata.Builder()
             .setTitle(song.title)
             .setArtist(song.artist)
@@ -499,37 +585,84 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun updateQueue() {
         val controller = mediaController ?: return
-        _currentQueueIndex.value = controller.currentMediaItemIndex
+        val currentIdx = controller.currentMediaItemIndex
+        _currentQueueIndex.value = currentIdx
         val count = controller.mediaItemCount
-        val items = ArrayList<QueueItem>(count)
-        for (i in 0 until count) {
+        if (count == 0) {
+            _queueItems.value = emptyList()
+            return
+        }
+
+        val timeline = controller.currentTimeline
+        val orderedIndices = ArrayList<Int>(count)
+        if (!timeline.isEmpty && currentIdx in 0 until count) {
+            val visited = HashSet<Int>(count)
+            var idx = currentIdx
+            while (idx != C.INDEX_UNSET && idx in 0 until count && visited.add(idx)) {
+                orderedIndices.add(idx)
+                idx = timeline.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, controller.shuffleModeEnabled)
+            }
+        } else {
+            for (i in 0 until count) orderedIndices.add(i)
+        }
+
+        val items = ArrayList<QueueItem>(orderedIndices.size)
+        for (i in orderedIndices) {
             val item = controller.getMediaItemAt(i)
-            val song = songsByUri[item.mediaId] ?: Song(0, Uri.parse(item.mediaId), item.mediaMetadata.title.toString(), item.mediaMetadata.artist.toString(), 0, "", null, "", 0, 0)
+            val song = songsByUri[item.mediaId] ?: Song(
+                0,
+                Uri.parse(item.mediaId),
+                item.mediaMetadata.title?.toString() ?: "Neznámá skladba",
+                item.mediaMetadata.artist?.toString() ?: "Neznámý umělec",
+                0,
+                "",
+                null,
+                "",
+                0,
+                0
+            )
             items.add(QueueItem(i, song, item.mediaMetadata.extras?.getBoolean("is_manual") == true))
         }
         _queueItems.value = items
     }
 
+    private fun findActiveLyricIndex(lines: List<LyricLine>, posMs: Long): Int {
+        var low = 0
+        var high = lines.lastIndex
+        var ans = -1
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (lines[mid].time <= posMs) {
+                ans = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return ans
+    }
+
     private fun startProgressUpdate() {
         progressJob?.cancel()
         progressJob = viewModelScope.launch {
-            while (isActive && mediaController?.isPlaying == true) {
+            while (isActive && isAppInForeground && mediaController?.isPlaying == true) {
                 val pos = mediaController?.currentPosition ?: 0L
                 if (pos != _progress.value) {
                     _progress.value = pos
                 }
                 val lines = _lyricsLines.value
                 if (lines.isNotEmpty() && lines.first().isSynced) {
-                    val idx = lines.indexOfLast { it.time <= pos }
+                    val idx = findActiveLyricIndex(lines, pos)
                     if (idx != _currentLyricIndex.value) _currentLyricIndex.value = idx
                 }
-                delay(75)
+                delay(if (isLyricsVisible) 75L else 300L)
             }
         }
     }
 
     private fun extractColors(artUri: Uri?) {
-        viewModelScope.launch(Dispatchers.IO) {
+        colorExtractJob?.cancel()
+        colorExtractJob = viewModelScope.launch(Dispatchers.IO) {
             if (artUri == null) { resetColors(); return@launch }
             try {
                 val loader = coil.Coil.imageLoader(context)
@@ -572,11 +705,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun resetColors() { _backgroundColors.value = Pair(Color(0xFF2B2B2B), Color.Black); _playerContentColor.value = Color.White }
 
-    fun fetchLyrics(artist: String, title: String) {
-        viewModelScope.launch {
+    fun fetchLyrics(artist: String, title: String, forceRefresh: Boolean = false) {
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
             _isLoadingLyrics.value = true
             _currentLyricIndex.value = -1
-            _lyricsLines.value = repository.fetchLyrics(artist, title)
+            _lyricsLines.value = repository.fetchLyrics(artist, title, forceRefresh)
             _isLoadingLyrics.value = false
         }
     }
@@ -597,7 +731,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun seekTo(p: Float) { mediaController?.let { it.seekTo(p.toLong()); _progress.value = p.toLong(); viewModelScope.launch { delay(150); startVisualizer() } } }
+    fun seekTo(p: Float) { mediaController?.let { it.seekTo(p.toLong()); _progress.value = p.toLong(); viewModelScope.launch { delay(150); syncVisualizerState() } } }
     fun toggleShuffle() { mediaController?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled; _shuffleModeEnabled.value = it.shuffleModeEnabled } }
     fun toggleRepeat() { mediaController?.let { val n = when(it.repeatMode) { Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE; Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL; else -> Player.REPEAT_MODE_OFF }; it.repeatMode = n; _repeatMode.value = n } }
 
@@ -646,13 +780,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applySkipSilenceToService(enabled: Boolean) {
-        try {
-            val intent = Intent(context, MusicService::class.java).apply {
-                action = "SET_SKIP_SILENCE"
-                putExtra("enabled", enabled)
-            }
-            context.startService(intent)
-        } catch (e: Exception) { }
+        val controller = mediaController ?: return
+        val args = Bundle().apply { putBoolean(MusicService.EXTRA_ENABLED, enabled) }
+        controller.sendCustomCommand(
+            SessionCommand(MusicService.COMMAND_SET_SKIP_SILENCE, Bundle.EMPTY),
+            args
+        )
     }
 
     fun togglePowerSaveMode(enabled: Boolean) {
@@ -772,7 +905,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun clearManualQueue() {
         val controller = mediaController ?: return
         val currentIdx = controller.currentMediaItemIndex
-        for (i in controller.mediaItemCount - 1 downTo (currentIdx + 1)) {
+        for (i in controller.mediaItemCount - 1 downTo 0) {
+            if (i == currentIdx) continue
             val item = controller.getMediaItemAt(i)
             if (item.mediaMetadata.extras?.getBoolean("is_manual") == true) {
                 controller.removeMediaItem(i)
@@ -804,6 +938,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         progressJob?.cancel()
         playlistFilterJob?.cancel()
         sleepTimerJob?.cancel()
+        playSongJob?.cancel()
+        colorExtractJob?.cancel()
+        lyricsJob?.cancel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             audioDeviceCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }
         }

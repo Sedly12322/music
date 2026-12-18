@@ -46,4 +46,9 @@ class FavoritesManager(context: Context) {
         uris.forEach { jsonArray.put(it) }
         prefs.edit().putString("fav_uris", jsonArray.toString()).apply()
     }
+
+    /** Clears migrated legacy favorites from SharedPreferences. */
+    fun clearFavorites() {
+        prefs.edit().remove("fav_uris").apply()
+    }
 }

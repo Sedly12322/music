@@ -103,13 +103,13 @@ fun getAllSongs(context: Context): List<Song> {
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
-                val title = cursor.getString(titleCol)
+                val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "Neznámá skladba"
                 val artist = cursor.getString(artistCol) ?: "Neznámý umělec"
                 val albumId = cursor.getLong(albumIdCol)
                 val album = cursor.getString(albumCol) ?: "Neznámé album"
                 val duration = cursor.getLong(durationCol)
                 val track = cursor.getInt(trackCol) % 1000
-                val extension = cursor.getString(nameCol).substringAfterLast('.', "").uppercase()
+                val extension = cursor.getString(nameCol)?.substringAfterLast('.', "")?.uppercase() ?: ""
 
                 val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
 
@@ -178,7 +178,10 @@ fun getAllAlbums(context: Context): List<Album> {
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
                 val artUri = ContentUris.withAppendedId(MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI, id)
-                albums.add(Album(id, cursor.getString(albumCol), cursor.getString(artistCol).let { if(it=="<unknown>") "Neznámý umělec" else it }, artUri, cursor.getInt(songsCol), cursor.getInt(yearCol)))
+                val albumTitle = cursor.getString(albumCol)?.takeIf { it.isNotBlank() } ?: "Neznámé album"
+                val rawArtist = cursor.getString(artistCol)
+                val albumArtist = if (rawArtist.isNullOrBlank() || rawArtist == "<unknown>") "Neznámý umělec" else rawArtist
+                albums.add(Album(id, albumTitle, albumArtist, artUri, cursor.getInt(songsCol), cursor.getInt(yearCol)))
             }
         }
     } catch (e: Exception) { e.printStackTrace() }
@@ -187,19 +190,44 @@ fun getAllAlbums(context: Context): List<Album> {
 
 val SPLIT_ARTIST_REGEX = Regex("(?i)\\s+(feat\\.|ft\\.|&|x|vs\\.)\\s+|[,;]\\s+")
 
-fun generateSmartArtists(songs: List<Song>): List<Artist> {
-    val artistMap = mutableMapOf<String, MutableSet<Long>>()
+fun generateSmartArtists(songs: List<Song>): List<Artist> =
+    buildSmartArtists(songs.map { it.artist to it.albumId })
+
+/**
+ * Splits featured/collaborating artists case-insensitively and assigns a deterministic 64-bit ID.
+ */
+internal fun buildSmartArtists(entries: List<Pair<String, Long>>): List<Artist> {
+    val artistAlbums = mutableMapOf<String, MutableSet<Long>>()
+    val displayNames = mutableMapOf<String, String>()
     val trackCounts = mutableMapOf<String, Int>()
-    songs.forEach { song ->
-        song.artist.split(SPLIT_ARTIST_REGEX).forEach { rawName ->
+    entries.forEach { (artistRaw, albumId) ->
+        artistRaw.split(SPLIT_ARTIST_REGEX).forEach { rawName ->
             val cleanName = rawName.trim()
             if (cleanName.isNotBlank()) {
-                trackCounts[cleanName] = trackCounts.getOrDefault(cleanName, 0) + 1
-                artistMap.getOrPut(cleanName) { mutableSetOf() }.add(song.albumId)
+                val key = cleanName.lowercase()
+                displayNames.putIfAbsent(key, cleanName)
+                trackCounts[key] = trackCounts.getOrDefault(key, 0) + 1
+                artistAlbums.getOrPut(key) { mutableSetOf() }.add(albumId)
             }
         }
     }
-    return artistMap.map { (name, albumIds) -> Artist(name.hashCode().toLong(), name, trackCounts[name] ?: 0, albumIds.size) }.sortedBy { it.name }
+    return artistAlbums.map { (key, albumIds) ->
+        Artist(
+            id = fnv1a64(key),
+            name = displayNames[key] ?: key,
+            numberOfTracks = trackCounts[key] ?: 0,
+            numberOfAlbums = albumIds.size
+        )
+    }.sortedBy { it.name.lowercase() }
+}
+
+private fun fnv1a64(input: String): Long {
+    var hash = -0x340d631b7bdddcdbL // 14695981039346656037UL
+    for (ch in input) {
+        hash = hash xor ch.code.toLong()
+        hash *= 0x100000001b3L // 1099511628211L
+    }
+    return hash
 }
 
 fun getAllArtists(context: Context): List<Artist> = emptyList()

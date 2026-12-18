@@ -29,11 +29,15 @@ class MainActivity : ComponentActivity() {
         val readAudioGranted = permissions[Manifest.permission.READ_MEDIA_AUDIO] ?: false
         val readImagesGranted = permissions[Manifest.permission.READ_MEDIA_IMAGES] ?: false
         val readExternalGranted = permissions[Manifest.permission.READ_EXTERNAL_STORAGE] ?: false
+        val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
 
         if (readAudioGranted || readExternalGranted) {
             // Pokud máme práva na čtení, znovu načteme celou knihovnu
             // Teď už by se měly načíst i ty cover.jpg obrázky
             viewModel.loadLibrary()
+        }
+        if (recordAudioGranted) {
+            viewModel.onAudioPermissionGranted()
         }
     }
 

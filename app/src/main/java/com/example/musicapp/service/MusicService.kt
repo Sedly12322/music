@@ -11,21 +11,25 @@ import android.os.Bundle
 import android.util.Base64
 import androidx.annotation.OptIn
 import androidx.core.graphics.drawable.toBitmap
-import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.example.musicapp.MainActivity
 import com.example.musicapp.ui.widget.MusicWidget
 import com.example.musicapp.ui.widget.MusicWidgetPrefs
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.*
@@ -101,19 +105,43 @@ class CustomBitmapLoader(
 
 
 class MusicService : MediaSessionService() {
+    companion object {
+        const val COMMAND_SET_SKIP_SILENCE = "com.example.musicapp.SET_SKIP_SILENCE"
+        const val COMMAND_ADD_TO_QUEUE_SHUFFLED = "com.example.musicapp.ADD_TO_QUEUE_SHUFFLED"
+        const val EXTRA_ENABLED = "enabled"
+        const val EXTRA_URI = "uri"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_ARTIST = "artist"
+        const val EXTRA_ART_URI = "art_uri"
+    }
+
+    private data class WidgetStateCache(
+        val title: String,
+        val artist: String,
+        val isPlaying: Boolean,
+        val artworkKey: String,
+        val artBase64: String
+    )
+
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var widgetUpdateJob: Job? = null
+    @Volatile
+    private var lastWidgetCache: WidgetStateCache? = null
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
+        val appPrefs = getSharedPreferences("music_app_prefs", Context.MODE_PRIVATE)
+        val initialSkipSilence = appPrefs.getBoolean("skip_silence", false)
+
         val exoPlayer = ExoPlayer.Builder(this).build().apply {
             setAudioAttributes(AudioAttributes.Builder()
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .setUsage(C.USAGE_MEDIA).build(), true)
             setHandleAudioBecomingNoisy(true)
+            skipSilenceEnabled = initialSkipSilence
         }
         player = exoPlayer
 
@@ -122,7 +150,7 @@ class MusicService : MediaSessionService() {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 updateWidget()
             }
-            override fun onMediaMetadataChanged(metadata: androidx.media3.common.MediaMetadata) = updateWidget()
+            override fun onMediaMetadataChanged(metadata: MediaMetadata) = updateWidget()
             override fun onPlaybackStateChanged(state: Int) = updateWidget()
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 val extras = Bundle().apply { putInt("AUDIO_SESSION_ID", audioSessionId) }
@@ -139,7 +167,93 @@ class MusicService : MediaSessionService() {
             putInt("AUDIO_SESSION_ID", exoPlayer.audioSessionId)
         }
 
+        val sessionCallback = object : MediaSession.Callback {
+            override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo
+            ): MediaSession.ConnectionResult {
+                val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                    .add(SessionCommand(COMMAND_SET_SKIP_SILENCE, Bundle.EMPTY))
+                    .add(SessionCommand(COMMAND_ADD_TO_QUEUE_SHUFFLED, Bundle.EMPTY))
+                    .build()
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailableSessionCommands(commands)
+                    .build()
+            }
+
+            override fun onCustomCommand(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+                customCommand: SessionCommand,
+                args: Bundle
+            ): ListenableFuture<SessionResult> {
+                return when (customCommand.customAction) {
+                    COMMAND_SET_SKIP_SILENCE -> {
+                        exoPlayer.skipSilenceEnabled = args.getBoolean(EXTRA_ENABLED, false)
+                        Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    COMMAND_ADD_TO_QUEUE_SHUFFLED -> {
+                        val uriStr = args.getString(EXTRA_URI)
+                            ?: return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE))
+                        val title = args.getString(EXTRA_TITLE) ?: ""
+                        val artist = args.getString(EXTRA_ARTIST) ?: ""
+                        val artUriStr = args.getString(EXTRA_ART_URI)
+
+                        val meta = MediaMetadata.Builder()
+                            .setTitle(title)
+                            .setArtist(artist)
+                            .apply { if (!artUriStr.isNullOrEmpty()) setArtworkUri(Uri.parse(artUriStr)) }
+                            .setExtras(Bundle().apply { putBoolean("is_manual", true) })
+                            .build()
+
+                        val mediaItem = MediaItem.Builder()
+                            .setUri(Uri.parse(uriStr))
+                            .setMediaId(uriStr)
+                            .setMediaMetadata(meta)
+                            .build()
+
+                        exoPlayer.addMediaItem(mediaItem)
+                        val newIndex = exoPlayer.mediaItemCount - 1
+
+                        if (exoPlayer.shuffleModeEnabled && newIndex >= 0) {
+                            val timeline = exoPlayer.currentTimeline
+                            val order = mutableListOf<Int>()
+                            if (!timeline.isEmpty) {
+                                val visited = HashSet<Int>()
+                                var idx = timeline.getFirstWindowIndex(true)
+                                while (idx != C.INDEX_UNSET && visited.add(idx)) {
+                                    order.add(idx)
+                                    idx = timeline.getNextWindowIndex(idx, Player.REPEAT_MODE_OFF, true)
+                                }
+                            }
+                            for (i in 0 until exoPlayer.mediaItemCount) {
+                                if (!order.contains(i)) order.add(i)
+                            }
+                            order.remove(newIndex)
+                            val curPos = order.indexOf(exoPlayer.currentMediaItemIndex)
+                            var insertPos = if (curPos >= 0) curPos + 1 else 0
+                            while (insertPos < order.size) {
+                                val itemAtPos = exoPlayer.getMediaItemAt(order[insertPos])
+                                if (itemAtPos.mediaMetadata.extras?.getBoolean("is_manual") == true) {
+                                    insertPos++
+                                } else {
+                                    break
+                                }
+                            }
+                            order.add(insertPos, newIndex)
+                            exoPlayer.setShuffleOrder(
+                                ShuffleOrder.DefaultShuffleOrder(order.toIntArray(), System.nanoTime())
+                            )
+                        }
+                        Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    }
+                    else -> super.onCustomCommand(session, controller, customCommand, args)
+                }
+            }
+        }
+
         mediaSession = MediaSession.Builder(this, exoPlayer)
+            .setCallback(sessionCallback)
             .setSessionActivity(pendingIntent)
             .setSessionExtras(sessionExtras)
             .setBitmapLoader(CustomBitmapLoader(applicationContext, serviceScope))
@@ -155,47 +269,65 @@ class MusicService : MediaSessionService() {
 
         val artworkUri = item.mediaMetadata.artworkUri
         val artworkData = item.mediaMetadata.artworkData
+        val artworkKey = artworkUri?.toString()
+            ?: artworkData?.let { "data:${it.size}:${it.contentHashCode()}" }
+            ?: ""
+
+        val cached = lastWidgetCache
+        if (cached != null &&
+            cached.title == title &&
+            cached.artist == artist &&
+            cached.isPlaying == isPlaying &&
+            cached.artworkKey == artworkKey
+        ) {
+            return
+        }
 
         widgetUpdateJob?.cancel()
         widgetUpdateJob = serviceScope.launch {
-            delay(200)
+            delay(150)
             val manager = GlanceAppWidgetManager(applicationContext)
             val glanceIds = manager.getGlanceIds(MusicWidget::class.java)
             if (glanceIds.isEmpty()) return@launch
 
-            var bitmap: Bitmap? = null
+            val base64Art = if (cached != null && cached.artworkKey == artworkKey) {
+                cached.artBase64
+            } else {
+                var bitmap: Bitmap? = null
 
-            // Coil načítání pro Glance Widget (Plocha)
-            if (artworkUri != null) {
-                try {
-                    val loader = coil.Coil.imageLoader(applicationContext)
-                    val request = coil.request.ImageRequest.Builder(applicationContext)
-                        .data(artworkUri)
-                        .allowHardware(false)
-                        .size(200)
-                        .build()
-                    val result = loader.execute(request)
-                    if (result is coil.request.SuccessResult) {
-                        bitmap = result.drawable.toBitmap()
-                    }
-                } catch (e: Exception) { e.printStackTrace() }
-            }
+                // Coil načítání pro Glance Widget (Plocha)
+                if (artworkUri != null) {
+                    try {
+                        val loader = coil.Coil.imageLoader(applicationContext)
+                        val request = coil.request.ImageRequest.Builder(applicationContext)
+                            .data(artworkUri)
+                            .allowHardware(false)
+                            .size(200)
+                            .build()
+                        val result = loader.execute(request)
+                        if (result is coil.request.SuccessResult) {
+                            bitmap = result.drawable.toBitmap()
+                        }
+                    } catch (e: Exception) { e.printStackTrace() }
+                }
 
-            // Fallback na vložená data tagu, pokud Coil selže nebo URI neexistuje
-            if (bitmap == null && artworkData != null) {
-                try {
-                    bitmap = BitmapFactory.decodeByteArray(artworkData, 0, artworkData.size)
-                } catch (e: Exception) { e.printStackTrace() }
-            }
+                // Fallback na vložená data tagu, pokud Coil selže nebo URI neexistuje
+                if (bitmap == null && artworkData != null) {
+                    try {
+                        bitmap = BitmapFactory.decodeByteArray(artworkData, 0, artworkData.size)
+                    } catch (e: Exception) { e.printStackTrace() }
+                }
 
-            var base64Art = ""
-            if (bitmap != null) {
-                try {
-                    val scaled = Bitmap.createScaledBitmap(bitmap!!, 150, 150, true)
-                    val out = ByteArrayOutputStream()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
-                    base64Art = Base64.encodeToString(out.toByteArray(), Base64.DEFAULT)
-                } catch (e: Exception) { e.printStackTrace() }
+                var encoded = ""
+                if (bitmap != null) {
+                    try {
+                        val scaled = Bitmap.createScaledBitmap(bitmap, 150, 150, true)
+                        val out = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                        encoded = Base64.encodeToString(out.toByteArray(), Base64.DEFAULT)
+                    } catch (e: Exception) { e.printStackTrace() }
+                }
+                encoded
             }
 
             glanceIds.forEach { id ->
@@ -204,10 +336,10 @@ class MusicService : MediaSessionService() {
                     prefs[MusicWidgetPrefs.artist] = artist
                     prefs[MusicWidgetPrefs.isPlaying] = isPlaying
                     prefs[MusicWidgetPrefs.artBase64] = base64Art
-                    prefs[longPreferencesKey("force_update")] = System.currentTimeMillis()
                 }
                 MusicWidget().update(applicationContext, id)
             }
+            lastWidgetCache = WidgetStateCache(title, artist, isPlaying, artworkKey, base64Art)
         }
     }
 
@@ -248,7 +380,9 @@ class MusicService : MediaSessionService() {
 
 object MusicServiceUtils {
     fun sendIntent(context: Context, action: String) {
-        val intent = Intent(context, MusicService::class.java).apply { this.action = action }
-        context.startService(intent)
+        try {
+            val intent = Intent(context, MusicService::class.java).apply { this.action = action }
+            context.startService(intent)
+        } catch (_: Exception) { }
     }
 }

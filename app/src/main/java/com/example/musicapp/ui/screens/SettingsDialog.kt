@@ -240,7 +240,7 @@ fun SettingsDialog(
                                         val selected = when {
                                             finishTrack -> sleepTimerFinishTrack
                                             mins == 0 -> !isTimerActive
-                                            else -> !sleepTimerFinishTrack && sleepTimerRemainingSec in ((mins - 1) * 60 + 1)..(mins * 60)
+                                            else -> !sleepTimerFinishTrack && sleepTimerRemainingSec in ((mins - 15) * 60 + 1)..(mins * 60)
                                         }
                                         Box(
                                             modifier = Modifier

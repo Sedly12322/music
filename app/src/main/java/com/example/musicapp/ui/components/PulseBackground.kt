@@ -15,14 +15,14 @@ private data class PulseWave(var radius: Float, var alpha: Float)
 @Composable
 fun PulseBackground(
     color: Color,
-    bounceScale: Float,
+    bounceScaleProvider: () -> Float,
     isPlaying: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val waves = remember { mutableStateListOf<PulseWave>() }
+    val waves = remember { ArrayList<PulseWave>() }
     var timeSinceLastSpawn by remember { mutableLongStateOf(0L) }
     var tick by remember { mutableLongStateOf(0L) }
-    val currentBounceScale by rememberUpdatedState(bounceScale)
+    val currentBounceProvider by rememberUpdatedState(bounceScaleProvider)
     val currentIsPlaying by rememberUpdatedState(isPlaying)
 
     LaunchedEffect(isPlaying) {
@@ -32,9 +32,10 @@ fun PulseBackground(
             withFrameNanos { currentTime ->
                 val dt = ((currentTime - lastFrameTime) / 1_000_000f).coerceIn(0f, 100f)
                 lastFrameTime = currentTime
+                val dtScale = dt / 16.6667f
                 timeSinceLastSpawn += dt.toLong()
 
-                val energy = (currentBounceScale - 1f).coerceAtLeast(0f)
+                val energy = (currentBounceProvider() - 1f).coerceAtLeast(0f)
                 val spawnThreshold = if (currentIsPlaying) (1200f - (energy * 2000f)).coerceAtLeast(400f) else 3500f
 
                 if (currentIsPlaying && timeSinceLastSpawn > spawnThreshold) {
@@ -46,7 +47,7 @@ fun PulseBackground(
                 while (iterator.hasNext()) {
                     val wave = iterator.next()
                     val expansionSpeed = 2f + (energy * 20f)
-                    wave.radius += expansionSpeed
+                    wave.radius += expansionSpeed * dtScale
                     wave.alpha = (1f - (wave.radius / 1500f)).coerceIn(0f, 1f)
                     if (wave.alpha <= 0f) iterator.remove()
                 }
@@ -59,8 +60,9 @@ fun PulseBackground(
     Canvas(modifier = modifier.fillMaxSize()) {
         val dummy = tick
         val center = Offset(size.width / 2, size.height / 2)
-        val energy = (currentBounceScale - 1f).coerceAtLeast(0f)
-        waves.forEach { wave ->
+        val energy = (currentBounceProvider() - 1f).coerceAtLeast(0f)
+        for (i in 0 until waves.size) {
+            val wave = waves[i]
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(Color.Transparent, color.copy(alpha = wave.alpha * 0.4f), Color.Transparent),

@@ -12,7 +12,7 @@ import kotlin.random.Random
 @Composable
 fun ParticleBackground(
     color: Color,
-    bounceScale: Float,
+    bounceScaleProvider: () -> Float,
     isPlaying: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -30,7 +30,7 @@ fun ParticleBackground(
     // Stav pro vynucení překreslení (tick)
     var tick by remember { mutableLongStateOf(0L) }
 
-    val currentBounceScale by rememberUpdatedState(bounceScale)
+    val currentBounceProvider by rememberUpdatedState(bounceScaleProvider)
 
     // Hlavní animační smyčka (běží jen při přehrávání, šetří baterii při pauze)
     LaunchedEffect(isPlaying) {
@@ -41,7 +41,7 @@ fun ParticleBackground(
                 val dt = ((time - lastTime) / 1_000_000_000f).coerceIn(0f, 0.1f)
                 lastTime = time
 
-                val musicEnergy = (currentBounceScale - 1f).coerceAtLeast(0f)
+                val musicEnergy = (currentBounceProvider() - 1f).coerceAtLeast(0f)
                 // Základní rychlost + násobič podle hudby
                 val speedMultiplier = 1.0f + (musicEnergy * 18f)
 
@@ -72,7 +72,7 @@ fun ParticleBackground(
 
         val w = size.width
         val h = size.height
-        val musicEnergy = (currentBounceScale - 1f).coerceAtLeast(0f)
+        val musicEnergy = (currentBounceProvider() - 1f).coerceAtLeast(0f)
 
         for (i in 0 until particleCount) {
             val drawRadius = radii[i] * (1f + musicEnergy * 1.5f)

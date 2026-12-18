@@ -19,3 +19,13 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Glance widget & ActionCallbacks (instantiated via reflection)
+-keep class com.example.musicapp.ui.widget.** { *; }
+
+# Room database, DAO & entities
+-keep class com.example.musicapp.data.** { *; }
+-keep class com.example.musicapp.model.** { *; }
+
+# Media3 service
+-keep class com.example.musicapp.service.MusicService { *; }
