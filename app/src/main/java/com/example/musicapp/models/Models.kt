@@ -15,7 +15,16 @@ enum class VisualizerType(val title: String) {
     STAR("Hvězda")
 }
 
-enum class LibraryTab { SONGS, ARTISTS, ALBUMS, PLAYLISTS }
+enum class LibraryTab { SONGS, ARTISTS, ALBUMS, PLAYLISTS, ONLINE }
+
+@Immutable
+data class OnlineRelease(
+    val identifier: String,
+    val title: String,
+    val artist: String,
+    val year: Int,
+    val coverArt: Uri?
+)
 
 sealed interface LibraryItem
 @Immutable
