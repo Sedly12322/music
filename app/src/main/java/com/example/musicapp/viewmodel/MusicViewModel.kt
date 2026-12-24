@@ -32,8 +32,10 @@ import androidx.palette.graphics.Palette
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.example.musicapp.data.FavoritesManager
+import com.example.musicapp.data.InternetArchiveRepository
 import com.example.musicapp.data.MusicDatabase
 import com.example.musicapp.data.MusicRepository
+import com.example.musicapp.data.OnlineSongCache
 import com.example.musicapp.model.*
 import com.example.musicapp.service.MusicService
 import com.example.musicapp.utils.SPLIT_ARTIST_REGEX
@@ -55,7 +57,12 @@ import kotlin.math.pow
 data class QueueItem(val index: Int, val song: Song, val isManual: Boolean)
 
 @OptIn(UnstableApi::class)
-class MusicViewModel(application: Application) : AndroidViewModel(application) {
+class MusicViewModel(
+    application: Application,
+    private val onlineRepository: InternetArchiveRepository
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, InternetArchiveRepository())
+
     private val context = application.applicationContext
     private val prefs = application.getSharedPreferences("music_app_prefs", Context.MODE_PRIVATE)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -67,7 +74,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- RYCHLÉ O(1) VYHLEDÁVACÍ MAPY PRO OPTIMALIZACI ---
     private var rawSongs: List<Song> = emptyList()
-    private var songsByUri: Map<String, Song> = emptyMap()
+    private val onlineSongCache = OnlineSongCache(prefs)
+    private var onlineSongsByUri: Map<String, Song> = onlineSongCache.load().associateBy { it.uri.toString() }
+    private var songsByUri: Map<String, Song> = onlineSongsByUri
 
     private val _albumArtByAlbumId = MutableStateFlow<Map<Long, Uri>>(emptyMap())
     val albumArtByAlbumId = _albumArtByAlbumId.asStateFlow()
@@ -82,6 +91,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val allAlbums = _allAlbums.asStateFlow()
     private val _allArtists = MutableStateFlow<List<Artist>>(emptyList())
     val allArtists = _allArtists.asStateFlow()
+
+    private val _onlineReleases = MutableStateFlow<List<OnlineRelease>>(emptyList())
+    val onlineReleases = _onlineReleases.asStateFlow()
+    private val _isOnlineLoading = MutableStateFlow(false)
+    val isOnlineLoading = _isOnlineLoading.asStateFlow()
+    private val _onlineError = MutableStateFlow<String?>(null)
+    val onlineError = _onlineError.asStateFlow()
+    private val _lastOnlineQuery = MutableStateFlow("")
+    val lastOnlineQuery = _lastOnlineQuery.asStateFlow()
 
     val allPlaylists = repository.getAllPlaylists()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
@@ -146,6 +164,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private var progressJob: Job? = null
     private var playlistFilterJob: Job? = null
+    private var onlineJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
 
@@ -409,7 +428,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val loadedSongs = repository.loadSongs()
             rawSongs = loadedSongs
-            songsByUri = loadedSongs.associateBy { it.uri.toString() }
+            songsByUri = onlineSongsByUri + loadedSongs.associateBy { it.uri.toString() }
 
             val artMap = HashMap<Long, Uri>()
             for (s in loadedSongs) {
@@ -716,10 +735,66 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun isFavorite(uri: Uri) = _favoriteIds.value.contains(uri.toString())
-    fun switchTab(t: LibraryTab) { _libraryTab.value = t }
+
+    fun searchOnline(query: String = "") {
+        onlineJob?.cancel()
+        _lastOnlineQuery.value = query
+        _isOnlineLoading.value = true
+        _onlineError.value = null
+        val job = viewModelScope.launch {
+            try {
+                _onlineReleases.value = onlineRepository.searchReleases(query)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _onlineReleases.value = emptyList()
+                _onlineError.value = "Katalog se nepodařilo načíst. Zkontroluj připojení k internetu."
+            } finally {
+                if (onlineJob == coroutineContext[Job]) _isOnlineLoading.value = false
+            }
+        }
+        onlineJob = job
+    }
+
+    fun selectOnlineRelease(release: OnlineRelease) {
+        playlistFilterJob?.cancel()
+        onlineJob?.cancel()
+        _selectedPlaylist.value = null
+        _filteredSongs.value = emptyList()
+        _filterTitle.value = release.title
+        _isOnlineLoading.value = true
+        _onlineError.value = null
+        val job = viewModelScope.launch {
+            try {
+                val tracks = onlineRepository.loadTracks(release)
+                onlineSongsByUri = onlineSongsByUri + tracks.associateBy { it.uri.toString() }
+                onlineSongCache.save(onlineSongsByUri.values.toList())
+                songsByUri = songsByUri + tracks.associateBy { it.uri.toString() }
+                _filteredSongs.value = tracks
+                if (tracks.isEmpty()) {
+                    _onlineError.value = "Tato nahrávka neobsahuje žádné FLAC skladby."
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _onlineError.value = "Skladby se nepodařilo načíst. Zkus to prosím znovu."
+            } finally {
+                if (onlineJob == coroutineContext[Job]) _isOnlineLoading.value = false
+            }
+        }
+        onlineJob = job
+    }
+
+    fun switchTab(t: LibraryTab) {
+        _libraryTab.value = t
+        if (t == LibraryTab.ONLINE && _onlineReleases.value.isEmpty() && onlineJob?.isActive != true) {
+            searchOnline()
+        }
+    }
 
     fun selectAlbum(a: Album) {
         playlistFilterJob?.cancel()
+        onlineJob?.cancel()
         _selectedPlaylist.value = null
         _filteredSongs.value = rawSongs
             .filter { it.albumId == a.id }
@@ -729,6 +804,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectArtist(a: Artist) {
         playlistFilterJob?.cancel()
+        onlineJob?.cancel()
         _selectedPlaylist.value = null
         _filteredSongs.value = rawSongs.filter { song ->
             song.artist.split(SPLIT_ARTIST_REGEX).any { it.trim().equals(a.name, ignoreCase = true) }
@@ -738,6 +814,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectPlaylist(p: Playlist) {
         playlistFilterJob?.cancel()
+        onlineJob?.cancel()
         _selectedPlaylist.value = p
         _filterTitle.value = p.name
         playlistFilterJob = viewModelScope.launch {
@@ -750,9 +827,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun clearFilter() {
         playlistFilterJob?.cancel()
         playlistFilterJob = null
+        onlineJob?.cancel()
         _selectedPlaylist.value = null
         _filteredSongs.value = null
         _filterTitle.value = null
+        _onlineError.value = null
     }
 
     fun createPlaylist(n: String) { viewModelScope.launch { repository.createPlaylist(n) } }
@@ -803,6 +882,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         progressJob?.cancel()
         playlistFilterJob?.cancel()
+        onlineJob?.cancel()
         sleepTimerJob?.cancel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             audioDeviceCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }

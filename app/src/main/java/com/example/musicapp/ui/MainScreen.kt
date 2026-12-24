@@ -55,6 +55,7 @@ import com.example.musicapp.model.LibraryTab
 import com.example.musicapp.model.Song
 import com.example.musicapp.ui.components.*
 import com.example.musicapp.ui.screens.FullPlayerScreen
+import com.example.musicapp.ui.screens.OnlineLibraryScreen
 import com.example.musicapp.ui.screens.SettingsDialog
 import com.example.musicapp.viewmodel.MusicViewModel
 import kotlinx.coroutines.launch
@@ -100,6 +101,8 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
     val filteredSongs by viewModel.filteredSongs.collectAsState()
     val filterTitle by viewModel.filterTitle.collectAsState()
     val selectedPlaylist by viewModel.selectedPlaylist.collectAsState()
+    val isOnlineLoading by viewModel.isOnlineLoading.collectAsState()
+    val onlineError by viewModel.onlineError.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
     var isSearchActive by remember { mutableStateOf(false) }
@@ -303,7 +306,8 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
                         Triple(LibraryTab.SONGS, "Skladby", Icons.Rounded.MusicNote),
                         Triple(LibraryTab.ARTISTS, "Umělci", Icons.Rounded.Person),
                         Triple(LibraryTab.ALBUMS, "Alba", Icons.Rounded.Album),
-                        Triple(LibraryTab.PLAYLISTS, "Playlisty", Icons.AutoMirrored.Rounded.QueueMusic)
+                        Triple(LibraryTab.PLAYLISTS, "Playlisty", Icons.AutoMirrored.Rounded.QueueMusic),
+                        Triple(LibraryTab.ONLINE, "Online", Icons.Rounded.Cloud)
                     )
                 }
 
@@ -343,15 +347,16 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
                                 imageVector = icon,
                                 contentDescription = null,
                                 tint = pillText,
-                                modifier = Modifier.size(15.dp)
+                                modifier = Modifier.size(14.dp)
                             )
-                            Spacer(modifier = Modifier.width(5.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = title,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 color = pillText,
-                                maxLines = 1
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -365,11 +370,24 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
                 val playingUri = currentSong?.uri
                 if (currentFilteredList != null) {
                     if (currentFilteredList.isEmpty()) {
-                        EmptyStateBox(
-                            icon = Icons.AutoMirrored.Rounded.QueueMusic,
-                            title = "Žádné skladby",
-                            subtitle = "Tento výběr je zatím prázdný."
-                        )
+                        when {
+                            currentTab == LibraryTab.ONLINE && isOnlineLoading -> Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(color = Color(0xFFBB86FC))
+                            }
+                            currentTab == LibraryTab.ONLINE && onlineError != null -> EmptyStateBox(
+                                icon = Icons.Rounded.CloudOff,
+                                title = "Online nahrávka",
+                                subtitle = onlineError!!
+                            )
+                            else -> EmptyStateBox(
+                                icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                                title = "Žádné skladby",
+                                subtitle = "Tento výběr je zatím prázdný."
+                            )
+                        }
                     } else {
                         LazyColumn(
                             contentPadding = PaddingValues(bottom = if (currentSong != null) 96.dp else 16.dp)
@@ -512,6 +530,10 @@ fun MusicAppScaffold(viewModel: MusicViewModel) {
                                     text = { Text("Nový playlist", fontWeight = FontWeight.Bold) }
                                 )
                             }
+                            LibraryTab.ONLINE -> OnlineLibraryScreen(
+                                viewModel = viewModel,
+                                bottomPadding = bottomPad
+                            )
                         }
                     }
                 }
